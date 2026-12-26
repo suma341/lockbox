@@ -26,7 +26,7 @@
 
 どのディレクトリからでも `lockbox` コマンドを使えるようにするため、`~/.zshrc`（または `~/.bash_profile`）に以下を追記する。
 ```zsh
-alias lockbox='python3 /Users/あなた/lockbox.py'
+echo "alias lockbox='python3 /Users/あなた/lockbox.py'" >> ~/.zshrc
 ```
 ※ `/Users/あなた/lockbox.py` は実際のフルパスに書き換える。
 
