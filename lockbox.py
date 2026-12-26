@@ -4,8 +4,10 @@ import time
 import platform
 import subprocess
 from datetime import datetime
+import json
 
 LOCK_FILE = os.path.expanduser("~/.lockbox_until")
+PID_FILE = os.path.expanduser("~/.lockbox_watch.pid")
 IS_WINDOWS = platform.system() == "Windows"
 
 if IS_WINDOWS:
@@ -13,6 +15,23 @@ if IS_WINDOWS:
         import pygetwindow as gw
     except ImportError:
         gw = None
+
+CONFIG_FILE = os.path.expanduser("~/.lockbox_config.json")
+DEFAULT_CONFIG = {
+    "apps": ["Discord"],
+    "urls": ["chrome://extensions"]
+}
+
+def load_config():
+    if not os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+        return DEFAULT_CONFIG
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return DEFAULT_CONFIG
 
 def get_unlock_time():
     if not os.path.exists(LOCK_FILE):
@@ -26,6 +45,45 @@ def get_unlock_time():
 def is_locked():
     unlock_time = get_unlock_time()
     return unlock_time is not None and time.time() < unlock_time
+
+def is_watch_running():
+    """すでに監視プロセスが裏で動いているか確認する（二重起動防止）"""
+    if not os.path.exists(PID_FILE):
+        return False
+    try:
+        with open(PID_FILE, "r") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)  # プロセスが存在するかチェック（終了はさせない）
+        return True
+    except (ValueError, OSError):
+        return False
+
+def start_watch_background():
+    """watch をターミナルから切り離してバックグラウンドで自動起動する"""
+    if is_watch_running():
+        print("（監視プロセスはすでにバックグラウンドで稼働中です）")
+        return
+
+    script_path = os.path.abspath(__file__)
+
+    if IS_WINDOWS:
+        python_exe = sys.executable.replace("python.exe", "pythonw.exe")
+        subprocess.Popen(
+            [python_exe, script_path, "watch"],
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.Popen(
+            [sys.executable, script_path, "watch"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+        )
+    print("監視プロセスをバックグラウンドで起動しました。")
 
 def cmd_run():
     try:
@@ -51,6 +109,7 @@ def cmd_run():
             with open(LOCK_FILE, "w") as f:
                 f.write(str(unlock_time))
             print("🔒 ロックを開始しました。")
+            start_watch_background()
         else:
             print("キャンセルしました。")
     except ValueError:
@@ -90,34 +149,43 @@ def notify_unlocked():
         subprocess.run(["osascript", "-e", script],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def kill_discord():
-    if IS_WINDOWS:
-        subprocess.run(["taskkill", "/F", "/IM", "Discord.exe"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(["killall", "Discord"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def kill_blocked_apps(apps):
+    for app in apps:
+        if IS_WINDOWS:
+            exe_name = app if app.lower().endswith(".exe") else f"{app}.exe"
+            subprocess.run(["taskkill", "/F", "/IM", exe_name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(["killall", app],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def block_chrome_extensions():
+def block_blocked_urls(urls):
+    if not urls:
+        return
     if IS_WINDOWS:
+        # Windowsはウィンドウタイトルにキーワードが含まれていたら閉じる簡易版
         if gw is None:
             return
         try:
             active = gw.getActiveWindow()
             if active and "Google Chrome" in active.title:
-                if "拡張機能" in active.title or "Extensions" in active.title:
-                    subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for keyword in urls:
+                    if keyword.lower() in active.title.lower():
+                        subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        break
         except Exception:
             pass
     else:
-        script = '''
+        # macOS: アクティブなタブのURLがどれかに一致したらタブだけ閉じる
+        url_conditions = " or ".join([f'currentURL starts with "{u}"' for u in urls])
+        script = f'''
         tell application "System Events"
             if exists process "Google Chrome" then
                 tell application "Google Chrome"
                     if (count of windows) > 0 then
                         set currentURL to URL of active tab of front window
-                        if currentURL starts with "chrome://extensions" then
+                        if {url_conditions} then
                             close active tab of front window
                         end if
                     end if
@@ -129,22 +197,31 @@ def block_chrome_extensions():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def cmd_watch():
+    # 自分のプロセスIDを記録（二重起動の防止用）
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
     was_locked = is_locked()
     print("監視を開始しました...")
-    while True:
-        currently_locked = is_locked()
-        if currently_locked:
-            kill_discord()
-            block_chrome_extensions()
-        elif was_locked and not currently_locked:
-            notify_unlocked()
-        was_locked = currently_locked
-        time.sleep(1)
+    try:
+        while True:
+            currently_locked = is_locked()
+            if currently_locked:
+                config = load_config()
+                kill_blocked_apps(config["apps"])
+                block_blocked_urls(config["urls"])
+            elif was_locked and not currently_locked:
+                notify_unlocked()
+            was_locked = currently_locked
+            time.sleep(1)
+    finally:
+        if os.path.exists(PID_FILE):
+            os.remove(PID_FILE)
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("使い方:")
-        print("  lockbox run     ロックを開始する")
+        print("  lockbox run     ロックを開始する（監視も自動起動）")
         print("  lockbox status  残り時間を確認する")
         print("  lockbox watch   監視プロセスを起動する")
         sys.exit(0)
@@ -158,7 +235,7 @@ if __name__ == "__main__":
         cmd_watch()
     elif command == "help":
         print("使い方:")
-        print("  lockbox run     ロックを開始する")
+        print("  lockbox run     ロックを開始する（監視も自動起動）")
         print("  lockbox status  残り時間を確認する")
         print("  lockbox watch   監視プロセスを起動する")
     else:
