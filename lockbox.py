@@ -218,6 +218,31 @@ def cmd_watch():
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
 
+def cmd_timer():
+    unlock_time = get_unlock_time()
+    if unlock_time is None or time.time() >= unlock_time:
+        print("現在はロックされていません。")
+        return
+
+    unlock_str = datetime.fromtimestamp(unlock_time).strftime("%Y/%m/%d %H:%M:%S")
+    print(f"解除予定: {unlock_str}（Ctrl+C で表示のみ終了）")
+
+    try:
+        while True:
+            remaining = unlock_time - time.time()
+            if remaining <= 0:
+                print("\r残り: 0時間 0分 0秒 — ロックが解除されました！   ")
+                break
+
+            hours = int(remaining // 3600)
+            minutes = int((remaining % 3600) // 60)
+            seconds = int(remaining % 60)
+            # \r で行頭に戻し、end="" と flush=True で同じ行を上書き表示する
+            print(f"\r残り: {hours}時間 {minutes:02d}分 {seconds:02d}秒   ", end="", flush=True)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nタイマー表示を終了しました（ロックと監視は継続中）。")
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("使い方:")
@@ -238,6 +263,8 @@ if __name__ == "__main__":
         print("  lockbox run     ロックを開始する（監視も自動起動）")
         print("  lockbox status  残り時間を確認する")
         print("  lockbox watch   監視プロセスを起動する")
+    elif command == "timer":
+        cmd_timer()
     else:
         print(f"不明なコマンドです: {command}")
         print("使用可能: run / status / watch")
